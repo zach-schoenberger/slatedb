@@ -60,6 +60,7 @@ use fail_parallel::{fail_point, FailPointRegistry};
 use futures::stream::BoxStream;
 use log::{debug, error, info, warn};
 use tokio::runtime::Handle;
+use tokio::sync::OwnedSemaphorePermit;
 use ulid::Ulid;
 
 use crate::compactions_store::{CompactionsStore, StoredCompactions};
@@ -193,7 +194,17 @@ pub(crate) struct CompactionWorkerHandler {
     /// to `.compactions` with the next heartbeat tick (see
     /// [`Self::heartbeat_owned_jobs`]); progress reports themselves never
     /// write.
-    job_progress: BTreeMap<Ulid, Option<CompactionContext>>,
+    job_progress: BTreeMap<Ulid, ActiveJob>,
+}
+
+/// A job that is active on this worker.
+struct ActiveJob {
+    /// The latest compaction context that the executor reported.
+    ctx: Option<CompactionContext>,
+    /// The permit from [`CompactionWorkerOptions::job_limiter`], if the
+    /// worker has a limiter. Removing the entry returns the permit, so every
+    /// path that ends the job releases it.
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl CompactionWorkerHandler {
@@ -319,7 +330,7 @@ impl CompactionWorkerHandler {
         // spec's sources against the manifest happens after the claim
         // succeeds, since only a manifest read after the claim is guaranteed
         // to be consistent with the claimed compaction.
-        let claimed = loop {
+        let (claimed, permits) = loop {
             let stored = self.stored.as_mut().expect(Self::EXPECT_LOADED);
             stored.refresh().await?;
             let mut dirty_compactions = stored.prepare_dirty()?;
@@ -352,6 +363,16 @@ impl CompactionWorkerHandler {
                     to_claim.push(c.clone());
                 }
             }
+            // A worker claims a job only with a permit from the shared limiter.
+            // It never waits for one. The permits are local to this loop
+            // iteration, so a CAS conflict returns them.
+            let mut permits: Vec<OwnedSemaphorePermit> = Vec::new();
+            if let Some(limiter) = &self.options.job_limiter {
+                permits = std::iter::from_fn(|| Arc::clone(limiter).try_acquire_owned().ok())
+                    .take(to_claim.len())
+                    .collect();
+                to_claim.truncate(permits.len());
+            }
             if to_claim.is_empty() {
                 debug!(
                     "No claimable compactions; skipping .compactions CAS write and executor dispatch [worker_id={}]",
@@ -371,7 +392,7 @@ impl CompactionWorkerHandler {
                 );
             }
             match stored.update(dirty_compactions).await {
-                Ok(()) => break to_claim,
+                Ok(()) => break (to_claim, permits),
                 Err(e) if e.is_sequenced_write_conflict() => {
                     debug!("claim conflict on .compactions; refreshing and retrying");
                     continue;
@@ -390,6 +411,9 @@ impl CompactionWorkerHandler {
         // validation in `build_job_args` cannot detect.
         let manifest = self.manifest_store.read_latest_manifest().await?;
 
+        // A claim that fails validation gets no permit. Unused permits drop
+        // at the end of this function.
+        let mut permits = permits.into_iter();
         for compaction in claimed {
             match Self::build_job_args(&compaction, manifest.core(), &self.worker_id) {
                 Ok(args) => {
@@ -398,8 +422,13 @@ impl CompactionWorkerHandler {
                         self.worker_id,
                         compaction.id()
                     );
-                    self.job_progress
-                        .insert(compaction.id(), compaction.ctx().cloned());
+                    self.job_progress.insert(
+                        compaction.id(),
+                        ActiveJob {
+                            ctx: compaction.ctx().cloned(),
+                            _permit: permits.next(),
+                        },
+                    );
                     Self::dispatch_to_executor(&self.executor, args);
                 }
                 Err(e) => {
@@ -424,7 +453,7 @@ impl CompactionWorkerHandler {
     /// `bytes_processed` is *cumulative* per job (the running byte total), not
     /// a delta.
     fn record_progress(&mut self, id: Ulid, bytes_processed: u64, ctx: CompactionContext) {
-        if let Some(latest) = self.job_progress.get_mut(&id) {
+        if let Some(job) = self.job_progress.get_mut(&id) {
             debug!(
                 "buffered progress [worker_id={}, id={}, bytes={}, output_ssts={}]",
                 self.worker_id,
@@ -432,7 +461,7 @@ impl CompactionWorkerHandler {
                 format_bytes_si(bytes_processed),
                 total_output_ssts(ctx.subcompactions())
             );
-            *latest = Some(ctx);
+            job.ctx = Some(ctx);
         }
     }
 
@@ -552,7 +581,7 @@ impl CompactionWorkerHandler {
                 }
 
                 let mut updated = existing.with_worker(Some(worker_spec.clone()));
-                if let Some(ctx) = self.job_progress.get(&id).and_then(|ctx| ctx.clone()) {
+                if let Some(ctx) = self.job_progress.get(&id).and_then(|job| job.ctx.clone()) {
                     published_output_ssts += total_output_ssts(ctx.subcompactions());
                     updated.set_ctx(Some(ctx));
                 }
@@ -644,7 +673,7 @@ impl CompactionWorkerHandler {
     // To release ownership of a job, use `release_claim` instead.
     fn stop_compaction_job(
         executor: &Arc<dyn CompactionExecutor + Send + Sync>,
-        job_progress: &mut BTreeMap<Ulid, Option<CompactionContext>>,
+        job_progress: &mut BTreeMap<Ulid, ActiveJob>,
         compaction_id: Ulid,
     ) {
         executor.stop_compaction_job(compaction_id);
@@ -1209,6 +1238,165 @@ mod tests {
         assert!(fx.handler.job_progress.is_empty());
         // No job was dispatched to the executor either.
         assert!(fx.executor.jobs().is_empty());
+    }
+
+    /// Builds a fixture whose options carry `limiter`.
+    async fn limited_fixture(
+        worker_id: &str,
+        limiter: &Arc<tokio::sync::Semaphore>,
+    ) -> WorkerFixture {
+        WorkerFixture::new_with_clock(
+            worker_id,
+            Arc::new(DefaultSystemClock::new()),
+            CompactionWorkerOptions {
+                max_concurrent_compactions: 4,
+                job_limiter: Some(Arc::clone(limiter)),
+                ..CompactionWorkerOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Rewrites one entry in `.compactions`, as the coordinator or another
+    /// worker would.
+    async fn rewrite_compaction(
+        fx: &WorkerFixture,
+        id: Ulid,
+        f: impl FnOnce(Compaction) -> Compaction,
+    ) {
+        let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        let c = dirty.value.get(&id).cloned().expect("compaction missing");
+        dirty.value.insert(f(c));
+        stored.update(dirty).await.unwrap();
+    }
+
+    #[test]
+    fn test_worker_options_default_has_no_job_limiter() {
+        assert!(CompactionWorkerOptions::default().job_limiter.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_worker_job_limiter_caps_claims_across_workers() {
+        let limiter = Arc::new(tokio::sync::Semaphore::new(2));
+        let mut fxs = [
+            limited_fixture("worker-A", &limiter).await,
+            limited_fixture("worker-B", &limiter).await,
+        ];
+        let ids: Vec<Ulid> = (1..=3).map(|i| Ulid::from_parts(i, 0)).collect();
+        for fx in &fxs {
+            for id in &ids {
+                fx.seed_scheduled_compaction(*id, vec![SourceId::SstView(fx.l0_view.id)])
+                    .await;
+            }
+        }
+
+        for _ in 0..2 {
+            for fx in fxs.iter_mut() {
+                fx.handler.poll_and_claim().await.unwrap();
+            }
+            let held: usize = fxs.iter().map(|fx| fx.handler.job_progress.len()).sum();
+            assert_eq!(held, 2);
+            assert_eq!(limiter.available_permits(), 0);
+        }
+
+        // Every job left unclaimed is untouched: no claim was written for it.
+        let mut running = 0;
+        for fx in &fxs {
+            for id in &ids {
+                let c = fx.read_compaction(*id).await.expect("compaction missing");
+                if fx.handler.job_progress.contains_key(id) {
+                    assert_eq!(c.status(), CompactionStatus::Running);
+                    running += 1;
+                } else {
+                    assert_eq!(c.status(), CompactionStatus::Scheduled);
+                    assert!(c.worker().is_none());
+                }
+            }
+        }
+        assert_eq!(running, 2);
+    }
+
+    #[tokio::test]
+    async fn test_worker_job_limiter_permit_returns_on_every_exit() {
+        let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        let id = Ulid::from_parts(1, 0);
+        let claim_one = || async {
+            let mut fx = limited_fixture("worker-A", &limiter).await;
+            fx.seed_scheduled_compaction(id, vec![SourceId::SstView(fx.l0_view.id)])
+                .await;
+            fx.handler.poll_and_claim().await.unwrap();
+            assert!(fx.handler.job_progress.contains_key(&id));
+            assert_eq!(limiter.available_permits(), 0);
+            fx
+        };
+
+        // The job finished.
+        let mut fx = claim_one().await;
+        let output = SortedRun::new(0, [SsTableView::identity(fake_output_handle(id))]);
+        fx.handler.handle_finished(id, Ok(output)).await.unwrap();
+        assert_eq!(limiter.available_permits(), 1);
+
+        // The job failed.
+        let mut fx = claim_one().await;
+        fx.handler
+            .handle_finished(id, Err(SlateDBError::InvalidDBState))
+            .await
+            .unwrap();
+        assert_eq!(limiter.available_permits(), 1);
+
+        // The heartbeat found that another worker owns the job.
+        let mut fx = claim_one().await;
+        rewrite_compaction(&fx, id, |c| {
+            c.with_worker(Some(WorkerSpec::new("worker-B".to_string(), 12345)))
+        })
+        .await;
+        fx.handler.heartbeat_owned_jobs().await.unwrap();
+        assert_eq!(limiter.available_permits(), 1);
+
+        // The poll found the running job rescheduled.
+        let mut fx = claim_one().await;
+        rewrite_compaction(&fx, id, |c| {
+            c.with_status(CompactionStatus::Scheduled).with_worker(None)
+        })
+        .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        assert!(fx.handler.job_progress.is_empty());
+        assert_eq!(limiter.available_permits(), 1);
+
+        // The worker shut down.
+        let mut fx = claim_one().await;
+        let empty: BoxStream<'_, WorkerMessage> = futures::stream::empty().boxed();
+        fx.handler.cleanup(empty, Ok(())).await.unwrap();
+        assert_eq!(limiter.available_permits(), 1);
+
+        // The claim failed validation against the post-claim manifest. A later
+        // valid claim still gets the permit.
+        let mut fx = limited_fixture("worker-A", &limiter).await;
+        let ghost_id = Ulid::from_parts(2, 0);
+        fx.seed_scheduled_compaction(
+            ghost_id,
+            vec![SourceId::SstView(Ulid::from_parts(u64::MAX, 0))],
+        )
+        .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        assert!(fx.handler.job_progress.is_empty());
+        assert_eq!(limiter.available_permits(), 1);
+        let c = fx
+            .read_compaction(ghost_id)
+            .await
+            .expect("compaction missing");
+        assert_eq!(c.status(), CompactionStatus::Scheduled);
+        rewrite_compaction(&fx, ghost_id, |c| c.with_status(CompactionStatus::Failed)).await;
+        let valid_id = Ulid::from_parts(3, 0);
+        fx.seed_scheduled_compaction(valid_id, vec![SourceId::SstView(fx.l0_view.id)])
+            .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        assert!(fx.handler.job_progress.contains_key(&valid_id));
+        assert_eq!(limiter.available_permits(), 0);
     }
 
     #[tokio::test(start_paused = true)]
