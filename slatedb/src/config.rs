@@ -1478,6 +1478,13 @@ pub struct CompactionWorkerOptions {
     /// Optional metrics reporting level for standalone compaction workers.
     /// Defaults to [`MetricLevel::default`] when unset.
     pub metric_level: Option<MetricLevel>,
+
+    /// A semaphore that several workers in one process share. A worker takes
+    /// one permit for each job that it claims. It keeps the permit until the
+    /// job leaves that worker. A worker that gets no permit does not claim.
+    /// `None` means that only `max_concurrent_compactions` limits the worker.
+    #[serde(skip)]
+    pub job_limiter: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 /// Default options for the compaction worker.
@@ -1495,6 +1502,7 @@ impl Default for CompactionWorkerOptions {
             min_filter_keys: 1000,
             compression_codec: None,
             metric_level: None,
+            job_limiter: None,
         }
     }
 }
